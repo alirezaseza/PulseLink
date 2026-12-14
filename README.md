@@ -123,7 +123,7 @@ stateDiagram-v2
 **Requirements:** Python 3.10+, [Xray-core](https://github.com/XTLS/Xray-core/releases), `curl`.
 
 ```bash
-git clone https://github.com/<your-username>/PulseLink.git
+git clone https://github.com/alirezaseza/PulseLink.git
 cd PulseLink
 python -m venv .venv
 source .venv/bin/activate        # Windows: .venv\Scripts\activate
