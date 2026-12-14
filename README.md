@@ -58,7 +58,7 @@ flowchart TB
     UI[Desktop panel] <--> Engine
 ```
 
-The engine runs in a background thread and the control window runs on the main thread.
+The asyncio engine runs in a background thread while the native control window runs on the main thread. The preferred window is rendered by **pywebview** (a native WebView window, not a hosted website or local web server); if pywebview/WebView2 is unavailable, the application falls back to a **Tkinter** control window. Set `HEADLESS=1` to run without the desktop window.
 
 ## 🔬 Testing pipeline
 
@@ -133,6 +133,8 @@ python bot.py
 ```
 
 On first run the channels in [`channels.txt`](channels.txt) are loaded into the database. Manage them later from the panel.
+
+For channels whose public web preview is disabled, PulseLink can optionally read sources through your own Telegram account using Telethon. Configure `TG_API_ID`, `TG_API_HASH` and `TG_SESSION` in `.env`, then run `python login_tg.py` once to create the local session. Keep the resulting `*.session` file private; it grants access to your Telegram account.
 
 ## ⚙️ Configuration
 
