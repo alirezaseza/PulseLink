@@ -1,0 +1,25 @@
+# Secrets
+.env
+.env.*
+!.env.example
+*.session
+*.session-journal
+
+# User data
+*.db
+*.db-*
+novco/
+result.json
+
+# Logs and temp files
+*.log
+*.log.*
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# Binaries
+*.exe
+*.dat
+*.zip
