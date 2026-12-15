@@ -1,351 +1,361 @@
 <div align="center">
 
-# ⚡ PulseLink
+# PulseLink
 
-**Self-hosted Telegram bot that harvests, benchmarks and delivers proxy configs through Xray-core.**
+**A self-hosted Telegram proxy distribution system with source ingestion, Xray-backed validation, tiered delivery and an operator dashboard.**
 
 ![Python](https://img.shields.io/badge/Python-3.10%2B-3776AB?logo=python&logoColor=white)
-![aiogram](https://img.shields.io/badge/aiogram-3.25%2B-2CA5E0?logo=telegram&logoColor=white)
-![asyncio](https://img.shields.io/badge/runtime-asyncio-009688)
+![aiogram](https://img.shields.io/badge/aiogram-3.x-2CA5E0?logo=telegram&logoColor=white)
 ![SQLite](https://img.shields.io/badge/storage-SQLite%20WAL-003B57?logo=sqlite&logoColor=white)
 ![Xray](https://img.shields.io/badge/core-Xray-5C2D91)
 
-[About](#-about) · [Architecture](#-architecture) · [Pipeline](#-testing-pipeline) · [Quick start](#-quick-start) · [Configuration](#%EF%B8%8F-configuration) · [فارسی](#-راهنمای-فارسی)
+[Quick start](#quick-start) · [Architecture](#architecture) · [Testing engine](#testing-engine) · [Operations](#operations) · [فارسی](#راهنمای-فارسی)
 
 </div>
 
 ---
 
-## 📖 About
+## Contents
 
-**PulseLink** solves a simple problem: public proxy lists are large, noisy and short-lived. Answering a ping does not mean a config works. PulseLink continuously collects configs, proves each one with real traffic through Xray-core, ranks them by latency and throughput, and delivers only the healthy ones over Telegram.
+- [System model](#system-model)
+- [Architecture](#architecture)
+- [Source ingestion](#source-ingestion)
+- [Benchmark engine](#benchmark-engine)
+- [Classification and delivery](#classification-and-delivery)
+- [Bot tunnel supervisor](#bot-tunnel-supervisor)
+- [Persistence model](#persistence-model)
+- [Desktop control plane](#desktop-control-plane)
+- [Quick start](#quick-start)
+- [Configuration](#configuration)
+- [Operations](#operations)
+- [Security](#security)
+- [Project structure](#project-structure)
+- [Operational boundaries](#operational-boundaries)
+- [راهنمای فارسی](#راهنمای-فارسی)
 
-It is a single self-hosted Python application: collector, benchmark engine, bot and desktop dashboard, with SQLite as the only datastore.
+## System model
 
-## ✨ Highlights
+PulseLink is a single-host application that combines four responsibilities:
 
-- **Multi-source collector:** public Telegram channels, GitHub repositories, NPV files, chat exports and manual paste
-- **Real-world testing:** every config runs in its own Xray process and must carry actual HTTPS traffic
-- **Automatic tiering:** latency and throughput decide the pool
-- **Self-healing tunnel:** the bot can route its own traffic through the best healthy config
-- **Strict Gemini check:** multi-round test with exit-country filtering
-- **Two control surfaces:** in-bot admin panel and a desktop dashboard
-- **Bilingual:** Persian and English
+1. Collect proxy share links from configured sources.
+2. Normalize, deduplicate and benchmark candidate configurations through Xray-core.
+3. Classify working configurations into delivery pools.
+4. Serve users through an aiogram Telegram bot and provide operator controls through a desktop dashboard.
 
-## 🏗 Architecture
+The bot, collector, tester, tunnel watchdog and dashboard are not separate deployable services. They share one application process, one SQLite database and a common controller/query layer.
 
-```mermaid
+## Architecture
+
+### Process and runtime topology
+
+~~~mermaid
 flowchart TB
-    subgraph Sources
-        TG[Telegram channels]
-        GH[GitHub repos]
-        FS[NPV / exports / paste]
+    subgraph MAIN["Main OS thread"]
+        WEB["pywebview dashboard"]
+        TK["Tkinter fallback"]
     end
-    subgraph Engine[asyncio engine]
-        COL[Collector] --> DEDUP[Parse and dedupe]
-        TEST[Tester] --> CLS[Classifier]
-        TUN[Tunnel watchdog]
+    subgraph ENGINE["Background engine thread · asyncio loop"]
+        BOT["aiogram polling + handlers"]
+        COL["Collectors"]
+        TEST["Benchmark scheduler"]
+        WATCH["Auto-cycle / watchdog"]
+        TUN["Bot tunnel supervisor"]
+        CTRL["Controller + query layer"]
+        BOT --> CTRL
+        COL --> CTRL
+        TEST --> CTRL
+        WATCH --> CTRL
+        TUN --> CTRL
     end
-    DB[(SQLite WAL)]
-    TG --> COL
-    GH --> COL
-    FS --> COL
-    DEDUP --> DB
-    DB --> TEST
-    CLS --> DB
-    DB --> TUN
-    DB --> BOT[aiogram bot] --> U((Users))
-    UI[Desktop panel] <--> Engine
-```
-
-The asyncio engine runs in a background thread while the native control window runs on the main thread. The preferred window is rendered by **pywebview** (a native WebView window, not a hosted website or local web server); if pywebview/WebView2 is unavailable, the application falls back to a **Tkinter** control window. Set `HEADLESS=1` to run without the desktop window.
-
-## 🧩 Runtime architecture and consistency model
-
-PulseLink is a **single-process, multi-threaded application with one primary asyncio event loop**, not a distributed service. The engine is started in a dedicated background thread; the desktop control surface remains on the main thread. The two surfaces share the same controller API and SQLite connection. This keeps the deployment footprint small, but also means the database file and process lifetime are part of the application boundary.
-
-### Runtime topology
-
-```mermaid
-flowchart TB
-    subgraph Main["Main thread"]
-        GUI["pywebview dashboard"]
-        FALLBACK["Tkinter fallback"]
-    end
-    subgraph Engine["Engine thread · asyncio event loop"]
-        POLL["aiogram polling + handlers"]
-        COLLECT["Source collectors"]
-        TEST["Xray test workers"]
-        WATCH["Auto-cycle + health watchdogs"]
-        TUN["Bot Telegram tunnel supervisor"]
-        POLL --> DBAPI["Controller / query layer"]
-        COLLECT --> DBAPI
-        TEST --> DBAPI
-        WATCH --> DBAPI
-        TUN --> DBAPI
-    end
-    GUI <--> CTRL["Panel controller API"]
-    FALLBACK <--> CTRL
-    CTRL <--> DBAPI
-    DBAPI <--> SQLITE[("SQLite · WAL")]
+    WEB <--> CTRL
+    TK <--> CTRL
+    CTRL <--> DB[("SQLite · WAL")]
     TEST --> XRAY["Temporary Xray processes"]
     TUN --> XRAY
-    XRAY --> SOCKS["127.0.0.1 SOCKS inbound"]
-    SOCKS --> NET["Selected physical network"]
-```
+    XRAY --> SOCKS["Loopback SOCKS inbound"]
+    SOCKS --> NET["Selected network path"]
+~~~
 
-The desktop layer does not directly own benchmark logic. It calls the controller surface exposed by the engine (start/stop jobs, read progress, change settings, inspect sources, manage imports and tunnel state). UI callbacks that need to enter the asyncio loop are marshalled back to that loop. The engine also publishes live progress structures for the dashboard and bot handlers.
+The engine runs in a dedicated background thread with one primary asyncio event loop. The desktop window runs on the main thread. The preferred control surface is pywebview; panel.py falls back to Tkinter when the modern window cannot be initialized. HEADLESS=1 disables the desktop window.
 
-### Threading, event-loop and database discipline
+### Concurrency model
 
-- The bot, collector, benchmark scheduler and tunnel watchdog share one asyncio loop. Network operations use asynchronous subprocesses and HTTP clients where possible.
-- CPU-bound or blocking filesystem/import work is moved to worker threads. NPV folder conversion and Telegram Desktop export parsing use bounded thread pools.
-- A single SQLite connection is shared across the GUI and engine threads with cross-thread access enabled; database operations are serialized by a re-entrant lock. Writes are committed through the query helper, and WAL mode plus a busy timeout reduce reader/writer contention.
-- Logging uses a queue handler and a listener thread. File and console I/O therefore do not run synchronously inside the event loop.
-- The Xray and speed-test concurrency limits are adjustable at runtime. A port pool allocates local loopback SOCKS ports, and each temporary process/configuration is cleaned up in a finally path.
+- Telegram polling, async HTTP operations, collectors, benchmark orchestration and watchdog tasks share the engine event loop.
+- Blocking file parsing and selected conversion operations are moved to worker threads.
+- Xray processes are launched as child processes and are terminated in cleanup paths.
+- The GUI communicates through the panel controller API; it does not own benchmark state.
+- A single SQLite connection is shared across threads. Cross-thread access is enabled and database operations are serialized with a re-entrant lock. WAL mode and a busy timeout reduce reader/writer contention.
+- Queue-based logging keeps routine file/console output away from the event loop.
 
-This is a compact single-host architecture, not a horizontally scalable worker system. Running multiple independent PulseLink processes against the same database is not a supported coordination model.
+This model is designed for one application instance on one host. It is not a distributed worker architecture, and multiple independent processes should not be treated as coordinated workers over the same database.
 
-### Ingestion and canonical configuration identity
+## Source ingestion
 
-All source adapters converge on one ingestion path:
+### Adapter boundary
 
-1. Extract candidate share URIs from source-specific payloads.
-2. Parse supported protocols into Xray outbound objects.
-3. Reject links that cannot be represented or tested by the configured Xray core.
-4. Serialize the normalized outbound with stable key ordering and hash it to form the configuration identity.
-5. Insert new rows idempotently and associate each observed configuration with its source.
-6. Revive previously dead entries when a newly ingested copy is seen, resetting the consecutive-failure state so it can be tested again.
+The source adapters converge on a shared ingestion path:
 
-The hash is derived from the normalized outbound rather than the raw share-link string. This avoids treating harmless textual differences as distinct configurations, while retaining material differences in transport, TLS/REALITY, credentials and endpoint settings.
+~~~mermaid
+flowchart TD
+    TG["Telegram public preview"] --> EXTRACT["Extract share URIs"]
+    GH["GitHub-hosted lists"] --> EXTRACT
+    PASTE["Manual paste"] --> EXTRACT
+    EXPORT["Telegram Desktop JSON / HTML / ZIP"] --> EXTRACT
+    NPV["NPV files and folders"] --> EXTRACT
+    TELE["Optional Telethon account reader"] --> EXTRACT
+    EXTRACT --> PARSE["Protocol parser"]
+    PARSE --> NORMAL["Normalize Xray outbound"]
+    NORMAL --> HASH["Stable serialization + hash"]
+    HASH --> UPSERT["Idempotent database insert"]
+~~~
 
-Source adapters include public Telegram preview pages, GitHub-hosted lists, manual text/paste input, Telegram Desktop exports (JSON/HTML/ZIP/folders), and NPV files. Optional Telethon access is used when a channel cannot be read through its public preview. The NPV watcher can independently monitor a configured download folder and convert new files without waiting for a manual collection action.
+Supported source paths include public Telegram preview pages, GitHub-hosted lists, manual paste, Telegram Desktop exports (JSON/HTML/ZIP/folders), NPV files and optional Telethon account access. Telethon is useful for channels whose public preview is unavailable; it requires a local Telegram session.
 
-### Benchmark transaction: from share URI to evidence
+### Canonical configuration identity
 
-A benchmark candidate is not classified from a TCP handshake alone. PulseLink translates the share URI into an Xray outbound, starts a temporary Xray process with a loopback-only SOCKS inbound, and sends test requests through that local proxy.
+The database identity is derived from a normalized Xray outbound rather than the original share-link string:
 
-The result pipeline distinguishes several kinds of evidence:
+1. Extract the URI from its source-specific representation.
+2. Parse the URI into protocol fields.
+3. Convert supported fields into an Xray outbound object.
+4. Serialize the normalized object with stable key ordering.
+5. Hash the serialization and use it as the configuration identity.
+6. Insert idempotently and retain source/observation metadata.
 
-- **Core startup:** whether the installed Xray build accepts the generated outbound and starts successfully.
-- **Reachability / latency:** a configurable HTTP(S) target is requested through the SOCKS proxy. The measured response timing is used as the latency signal.
-- **Real-site verification:** when enabled, the tester checks actual HTTPS responses from the configured site set. It validates expected HTTP status, minimum response size and, where configured, expected body markers. A proxy that answers a tiny ping but cannot open real sites is retained as a ping-only/free candidate and is not promoted to Premium.
-- **Throughput:** a configurable download is performed through the same proxy. The result is accepted only when the HTTP response is successful and a minimum amount of data was received; an error page is not treated as speed.
-- **Classification:** current test mode and editable thresholds determine Premium, Free, out-of-tier or Dead status. Consecutive failure thresholds distinguish new entries from configurations that have worked before.
+This makes harmless formatting differences collapse into one configuration while preserving meaningful differences in endpoint, credentials, transport and TLS-related settings. When a previously dead configuration is observed again, the ingestion path can revive it for a fresh test cycle.
 
-The engine limits concurrent Xray processes separately from concurrent downloads. This prevents a large number of simultaneous throughput tests from competing for the same bandwidth and distorting each other's measurements. On Windows, the test executable can be isolated under a distinct process name and bound to the selected physical interface so benchmark traffic can be routed outside a system VPN when the host's routing setup supports that policy.
+## Benchmark engine
 
-A successful benchmark is a point-in-time observation from the machine's network path. It is not a guarantee of future uptime, anonymity or operator trustworthiness.
+### Candidate transaction
 
-### Database lifecycle and delivery fairness
+A configuration is not marked healthy merely because its TCP port accepts a connection. The tester creates an isolated Xray process with a loopback SOCKS inbound and routes test requests through the corresponding outbound.
 
-The SQLite schema separates configuration state from user delivery state:
-
-| Data group | Role |
-|---|---|
-| configs | Canonical hash, original share link, source, status, ping, speed, failure history, last benchmark batch, real-site evidence and Gemini-specific state |
-| sources, seen, scan_log | Source definitions, per-source observation history and collection diagnostics |
-| users, usage | Account language, subscription expiry, referral bonus and daily quota counters |
-| given | Per-user configuration delivery history; prevents repeatedly returning the same endpoint to one user |
-| settings, manual_pastes, npv_log | Runtime configuration, imported paste metadata and NPV conversion history |
-
-Delivery is a query-and-record operation: the bot selects candidates according to plan/tier, benchmark freshness, health evidence and the user's prior delivery history, then records the selected configuration in the per-user history table. Optional live delivery checks can test a small candidate batch before choosing the best current result. The selection logic prefers current healthy benchmark results, then older healthy results, and only later entries with a recent failure history. Premium requests may fall back to the Free pool when no Premium candidate is available.
-
-Daily quota accounting is separate for Free, Premium and Gemini deliveries. Subscription rank is derived from expiry timestamps; referral bonuses increase the daily Free allowance. The database is local to the host, so backups and filesystem permissions are the operator's responsibility.
-
-### Telegram tunnel as an independent supervised subsystem
-
-The optional bot tunnel is separate from the per-candidate benchmark workers. It can use either a manually supplied configuration or the best candidates from the benchmark database. In automatic mode it probes the five highest-ranked candidates in parallel, then tries them in measured order and verifies access to the Telegram Bot API through the selected tunnel.
-
-The watchdog follows a critical failure-disambiguation rule: before declaring the active proxy dead, it checks direct connectivity without the VPN. If the physical Internet is down, it waits and retries rather than discarding a working proxy because the host temporarily lost upstream connectivity. If direct connectivity is healthy and the tunnel still fails, it moves to the next candidate. A manually configured tunnel can optionally fall back to the benchmark-ranked pool.
-
-### Operational boundaries
-
-- SQLite is the system of record; the application does not require Redis, PostgreSQL or an external queue.
-- The dashboard and bot are control surfaces for the same engine and should be operated as one process.
-- The configured Xray binary determines which outbound features can be tested. A share link accepted by a source extractor is not necessarily supported by the installed Xray version.
-- Public proxy endpoints are untrusted third-party infrastructure. Benchmark success is not a security audit, and the proxy operator may observe traffic metadata or unencrypted content.
-- Telegram session files, bot tokens, database files and environment configuration must be protected as credentials or user data.
-
-## 🔬 Testing pipeline
-
-```mermaid
+~~~mermaid
 sequenceDiagram
-    participant Q as Queue
-    participant X as Xray-core
-    participant N as Internet
-    participant D as Database
-    Q->>X: start local SOCKS inbound for one config
-    X->>N: latency probe (configurable target)
-    X->>N: throughput download
-    X->>N: real HTTPS checks (Google, YouTube, Telegram)
-    N-->>D: ping, speed, web status
-    D->>D: classify and enforce premium cap
-```
+    participant Q as Test scheduler
+    participant X as Xray child process
+    participant S as SOCKS inbound
+    participant T as Test targets
+    participant DB as SQLite
+    Q->>X: Start temporary config
+    X->>S: Bind loopback listener
+    Q->>S: Send probe request
+    S->>T: Forward through outbound
+    T-->>Q: HTTP response / bytes
+    Q->>DB: Store evidence and classification
+    Q->>X: Terminate process
+~~~
 
-### Classification rules (defaults)
+### Evidence levels
 
-| Pool | Rule |
+| Test | Signal | Interpretation |
+|---|---|---|
+| Core startup | Xray accepts the generated outbound and starts | The installed core can parse and initialize the configuration. |
+| Latency | HTTP(S) request through local SOCKS | End-to-end request timing through the proxy. |
+| Real-site verification | Status code, minimum response size and optional body markers | The proxy can reach configured real services, not just a tiny probe endpoint. |
+| Throughput | Bounded download through the same proxy | Approximate transfer rate for the test window. |
+| Classification | Thresholds plus failure history and test mode | Current delivery-pool eligibility. |
+
+Real-site verification prevents a proxy that only answers a lightweight ping from being promoted to Premium. A point-in-time benchmark is evidence about the host's current network route, not a guarantee of future uptime or operator trustworthiness.
+
+### Resource control
+
+The engine has separate limits for concurrent Xray processes and simultaneous speed downloads. A local port pool allocates loopback SOCKS listeners. The configured concurrency can be changed at runtime. On supported Windows setups, test traffic can be isolated under a distinct executable name and bound to a selected physical interface when the host routing policy permits it.
+
+## Classification and delivery
+
+The tester classifies candidates using editable thresholds and failure history. The current documented defaults are:
+
+| Pool | Default condition |
 |---|---|
-| 💎 Premium | speed ≥ 0.6 Mbit/s **and** ping ≤ 600 ms |
-| 🟢 Free | speed 0.1 – 0.6 Mbit/s **and** ping ≤ 1500 ms |
-| 💀 Dead | no connection, too slow or ping above the limit |
+| Premium | Speed ≥ 0.6 Mbit/s and ping ≤ 600 ms |
+| Free | Speed 0.1–0.6 Mbit/s and ping ≤ 1500 ms |
+| Dead | Connection failure or metrics outside accepted limits |
 
-- A config that answers ping but fails the real-site check is never promoted to Premium.
-- The Premium pool is capped at **40** and keeps the fastest ones.
-- Failures tolerated: **3** for new configs, **2** for previously working ones.
-- Every threshold is editable at runtime.
+Additional rules:
 
-### Gemini test
+- A candidate that passes a ping but fails the real-site check is not promoted to Premium.
+- The Premium pool is capped at 40 entries and retains the fastest eligible configurations.
+- New candidates tolerate three failures; previously working candidates tolerate two.
+- Runtime thresholds can be edited from the operator controls.
 
-Runs on the top **50** healthy configs: **3** rounds that must all pass, a time-to-first-byte limit, a real download and a blocked exit-country list. Configs are re-checked live before delivery.
+Delivery is a query-and-record operation. The bot selects eligible candidates using plan, pool, benchmark freshness, health evidence and each user's delivery history. The selected configuration is then recorded in the per-user history to avoid repeatedly returning the same endpoint.
 
-## 🧠 Engineering notes
+Premium requests can fall back to the Free pool when no eligible Premium configuration is available. Daily quotas are tracked separately for Free, Premium and Gemini deliveries. Subscription rank is derived from expiry timestamps; referral bonuses increase the daily Free allowance.
 
-| Concern | Approach |
-|---|---|
-| Isolation | One short-lived Xray process and local SOCKS port per tested config |
-| Concurrency | `asyncio` with adjustable limits and a port pool (20000–20249) |
-| Deduplication | Unique hash per config |
-| Storage | SQLite in WAL mode with indexes on the hot queries |
-| Resilience | Proxy auto-detection, polling restart and tunnel watchdog |
-| Stability | Tunnel switches only when a candidate scores 10% better |
-
-### Config lifecycle
-
-```mermaid
-stateDiagram-v2
-    [*] --> New: collected
-    New --> Premium: fast and low latency
-    New --> Free: meets base limits
-    New --> Dead: 3 failures
-    Premium --> Free: above the cap or degraded
-    Free --> Premium: qualifies
-    Premium --> Dead: 2 failures
-    Free --> Dead: 2 failures
-```
-
-## 🚀 Quick start
-
-**Requirements:** Python 3.10+, [Xray-core](https://github.com/XTLS/Xray-core/releases), `curl`.
-
-```bash
-git clone https://github.com/alirezaseza/PulseLink.git
-cd PulseLink
-python -m venv .venv
-source .venv/bin/activate        # Windows: .venv\Scripts\activate
-pip install -r requirements.txt
-cp .env.example .env             # then edit .env
-python bot.py
-```
-
-On first run the channels in [`channels.txt`](channels.txt) are loaded into the database. Manage them later from the panel.
-
-For channels whose public web preview is disabled, PulseLink can optionally read sources through your own Telegram account using Telethon. Configure `TG_API_ID`, `TG_API_HASH` and `TG_SESSION` in `.env`, then run `python login_tg.py` once to create the local session. Keep the resulting `*.session` file private; it grants access to your Telegram account.
-
-## ⚙️ Configuration
-
-### Environment
-
-| Variable | Required | Description |
-|---|:---:|---|
-| `BOT_TOKEN` | ✅ | Token from [@BotFather](https://t.me/BotFather) |
-| `ADMIN_ID` | ✅ | Main admin, receives notifications |
-| `ADMIN_IDS` | | Extra admins, comma separated |
-| `XRAY_PATH` | | Xray binary (default `xray`) |
-| `PROXY` | | e.g. `socks5://127.0.0.1:10808` |
-| `XRAY_PAR` / `SPEED_PAR` | | Parallel tests / parallel speed tests |
-| `GITHUB_TOKEN` | | Higher GitHub API rate limit |
-| `TG_API_ID`, `TG_API_HASH` | | Read sources with a Telegram account |
-| `SUPPORT_USER` | | Support username |
-| `HEADLESS` | | `1` runs without a window |
-
-### Runtime settings (defaults)
-
-| Setting | Default | Meaning |
-|---|:---:|---|
-| Mode | manual | Switch to auto for scheduled cycles |
-| Auto interval | 15 min | Collect and retest cycle |
-| Collection window | 24 h | How far back to read |
-| Collect concurrency | 4 | Channels read at once |
-| Tunnel check | 30 s | Health check interval |
-
-## 👥 Plans
+### Plans and quotas
 
 | Plan | Free configs/day | Premium/day | Gemini/day |
-|---|:---:|:---:|:---:|
-| Free | 8 | – | – |
-| Premium | 50 | 15 | – |
+|---|---:|---:|---:|
+| Free | 8 | — | — |
+| Premium | 50 | 15 | — |
 | Legend | 100 | 40 | 40 |
 
-Each referral adds **+2** daily configs. Payments are card-to-card with manual receipt approval.
+Each referral adds two daily Free configurations. Payment approval is handled manually by the operator.
 
-## 🤖 Commands
+## Bot tunnel supervisor
 
-| Command | Access | Action |
+The optional tunnel used by the bot itself is a separate supervised subsystem. It can use a manually configured proxy or select candidates from the benchmark database.
+
+In automatic mode, the supervisor probes a shortlist of up to five high-ranked candidates, attempts them in measured order and verifies Telegram Bot API access through the selected tunnel.
+
+The watchdog distinguishes proxy failure from physical Internet failure. Before declaring the active proxy dead, it checks direct connectivity without the VPN. If the host's upstream Internet is unavailable, the watchdog waits and retries rather than incorrectly discarding a working proxy. If direct connectivity is healthy but the tunnel fails, it can move to another candidate.
+
+## Persistence model
+
+SQLite is the system of record. The main data groups are:
+
+| Tables / records | Responsibility |
+|---|---|
+| configs | Canonical hash, original link, source, status, ping, speed, failures, timestamps and verification state |
+| sources, seen, scan_log | Source definitions, observation history and collection diagnostics |
+| users, usage | Language, subscription expiry, referral data and daily quota counters |
+| given | Per-user configuration delivery history |
+| settings | Runtime configuration |
+| manual_pastes, npv_log | Manual imports and NPV conversion history |
+
+The dashboard and bot query the same store. The database is local to the host; backup, access control and retention are operator responsibilities.
+
+## Desktop control plane
+
+panel.py provides the controller-facing desktop application. It tries the pywebview implementation in panel_web.py first and falls back to Tkinter. The dashboard exposes operational views such as collection/test progress, source management, working configurations, users, settings and live logs.
+
+The panel is a control surface for the engine, not a separate web service. In headless mode, the bot and engine continue without opening a desktop window.
+
+## Quick start
+
+### Requirements
+
+- Python 3.10+
+- Xray-core binary compatible with the configuration formats used by the project
+- Telegram bot token from @BotFather
+- Telegram admin user ID
+
+### Install and run
+
+~~~bash
+git clone https://github.com/alirezaseza/PulseLink.git
+cd PulseLink
+
+python -m venv .venv
+source .venv/bin/activate
+# Windows: .venv\Scripts\activate
+
+pip install -r requirements.txt
+cp .env.example .env
+~~~
+
+Edit .env and then run:
+
+~~~bash
+python bot.py
+~~~
+
+On first startup, configured channels from channels.txt are loaded into the database.
+
+### Optional Telegram account access
+
+For channels that cannot be read through public preview pages, configure TG_API_ID, TG_API_HASH and TG_SESSION. Run login_tg.py once to create the local Telethon session.
+
+~~~bash
+python login_tg.py
+~~~
+
+Keep the resulting session file private. It grants access to the Telegram account.
+
+## Configuration
+
+### Environment variables
+
+| Variable | Required | Description |
 |---|---|---|
-| `/start` | all | Main menu |
-| `/ping` | all | Response time |
-| `/admin` | admins | Admin panel |
-| `/stats` | admins | Last scan per source |
+| BOT_TOKEN | Yes | Telegram bot token |
+| ADMIN_ID | Yes | Primary administrator ID |
+| ADMIN_IDS | No | Additional comma-separated admin IDs |
+| XRAY_PATH | No | Xray executable path; defaults to xray |
+| PROXY | No | Optional proxy for Telegram/network access |
+| SUPPORT_USER | No | Support account shown by the bot |
+| GITHUB_TOKEN | No | Optional token for GitHub API access |
+| TG_API_ID / TG_API_HASH | Optional | Telethon account credentials |
+| TG_SESSION | No | Local session name |
+| STICKER_WELCOME / STICKER_OK | No | Optional Telegram sticker IDs |
+| XRAY_PAR | No | Xray test process concurrency |
+| SPEED_PAR | No | Concurrent speed-test limit |
+| CHUNK | No | Benchmark scheduling chunk size |
+| HEADLESS | No | Set to 1 to disable desktop window |
 
-## 🗄 Data model
+The repository includes [.env.example](.env.example). Never commit the real .env file, bot token or Telegram session.
 
-| Table | Content |
+## Operations
+
+### Runtime settings
+
+The operator interface exposes manual/automatic mode, collection and test controls, source management and runtime thresholds. The documented default auto interval is 15 minutes; collection and tunnel-check intervals can be adjusted through runtime settings.
+
+### Bot commands
+
+| Command | Access | Purpose |
+|---|---|---|
+| /start | All users | Main menu |
+| /ping | All users | Bot response time |
+| /admin | Administrators | Admin controls |
+| /stats | Administrators | Source scan status |
+
+### Troubleshooting
+
+| Symptom | Check |
 |---|---|
-| `configs` | Links, protocol, status, ping, speed, failures |
-| `sources` | Channels and repositories |
-| `users`, `usage`, `given` | Accounts, quotas, delivery history |
-| `scan_log`, `seen`, `npv_log` | Collection history |
-| `settings` | Runtime configuration |
+| Xray executable not found | Set XRAY_PATH to the installed binary. |
+| Telegram API unreachable | Check outbound network access and optional PROXY. |
+| No new configurations | Check channels.txt, collection age window and live logs. |
+| Tests route through the host VPN | Review Windows routing/binding configuration for the test executable. |
+| Desktop window does not open | Check WebView2/pywebview; Tkinter is the fallback. Use HEADLESS=1 on servers. |
 
-Supported protocols: `vless` · `vmess` · `trojan` · `ss`
+## Security
 
-## 📁 Project layout
+- Keep .env, Telegram session files and database files private.
+- Revoke a leaked bot token immediately.
+- Treat public proxy configurations as untrusted third-party infrastructure.
+- A successful benchmark does not establish anonymity, confidentiality or operator integrity.
+- Protect database backups because they contain user and delivery-history data.
 
-```
+## Project structure
+
+~~~text
 PulseLink/
-├── bot.py            # engine: collector, tester, bot
-├── panel.py          # panel controller + Tkinter fallback
+├── bot.py            # bot runtime, orchestration, collectors and benchmark engine
+├── panel.py          # panel controller and Tkinter fallback
 ├── panel_web.py      # pywebview dashboard
-├── login_tg.py       # optional Telegram account login
-├── channels.txt      # default sources
+├── login_tg.py       # optional Telethon session setup
+├── channels.txt      # default collection sources
 ├── requirements.txt
-└── .env.example
-```
+├── .env.example
+└── README.md
+~~~
 
-## 🩺 Troubleshooting
+## Operational boundaries
 
-| Problem | Fix |
-|---|---|
-| `xray not found` | Set `XRAY_PATH` |
-| Telegram unreachable | Set `PROXY` or turn your VPN on |
-| Nothing collected | Check the collection window and the live log |
-| Tests go through your VPN (Windows) | Route `xray_test.exe` as direct |
+- PulseLink is a single-process, single-host system; it is not horizontally scalable.
+- SQLite is local storage, not a distributed coordination layer.
+- Xray version determines which outbound features can be initialized and tested.
+- Source extraction depends on external formats and service availability.
+- Test results are time- and network-dependent.
 
-## 🔒 Security
+## License and disclaimer
 
-- `.env`, `*.session` and `*.db` are git-ignored. Never force-add them.
-- Revoke any leaked token immediately.
-- Public configs are untrusted: their operators can observe connection metadata.
-
-## ⚠️ Disclaimer
-
-For research and education. You are responsible for complying with applicable laws.
+For research and educational use. Users and operators are responsible for complying with applicable laws and service terms.
 
 ---
 
-## 🇮🇷 راهنمای فارسی
+## راهنمای فارسی
 
-### درباره
+PulseLink یک سامانه خودمیزبان برای جمع‌آوری کانفیگ‌های پراکسی، آزمایش آن‌ها با Xray و تحویل کانفیگ‌های فعال از طریق ربات تلگرام است. پنل دسکتاپ و ربات از یک موتور اجرایی و یک پایگاه داده SQLite استفاده می‌کنند.
 
-لیست‌های عمومی کانفیگ شلوغ و زودگذرند و جواب دادن به پینگ یعنی سالم بودن نیست. این برنامه هر کانفیگ را با ترافیک واقعی آزمایش می‌کند و فقط موارد سالم را تحویل می‌دهد.
+### اجرای سریع
 
-### اجرا
+1. Python 3.10+ و Xray-core را نصب کنید.
+2. وابستگی‌ها را با pip install -r requirements.txt نصب کنید.
+3. از .env.example یک فایل .env بسازید و BOT_TOKEN و ADMIN_ID را تنظیم کنید.
+4. دستور python bot.py را اجرا کنید.
 
-**PulseLink** ربات تلگرامی است که کانفیگ‌ها را جمع می‌کند، با Xray تست می‌کند و بر اساس پینگ و سرعت دسته‌بندی می‌کند.
-
-1. پایتون ۳٫۱۰ به بالا، Xray-core و curl را نصب کنید.
-2. دستور `pip install -r requirements.txt` را بزنید.
-3. از روی `.env.example` فایل `.env` بسازید و توکن و آیدی ادمین را وارد کنید.
-4. دستور `python bot.py` را اجرا کنید. چنل‌های `channels.txt` خودکار اضافه می‌شوند.
+برای خواندن کانال‌های بدون پیش‌نمایش عمومی، Telethon اختیاری است. فایل session تلگرام را محرمانه نگه دارید.
